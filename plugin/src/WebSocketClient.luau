@@ -7,21 +7,31 @@ local Protocol = require(script.Parent.Protocol)
 local MAX_WIRE_BYTES = 48 * 1024
 -- Leave room to append transportSequence without re-encoding the object.
 local MAX_MESSAGE_BYTES = MAX_WIRE_BYTES - 64
-local MESSAGE_FRAGMENT_BYTES = 4 * 1024
+-- A fragment is JSON text carried inside another JSON string, so escaping can
+-- grow it. Start large and shrink a fragment only if its frame does not fit.
+local MESSAGE_FRAGMENT_BYTES = 16 * 1024
+local MIN_FRAGMENT_BYTES = 256
 local MAX_PENDING_BYTES = 64 * 1024 * 1024
 local MAX_SEQUENCE = 9007199254740991
+local BATCH_PREFIX = '{"type":"' .. Protocol.ClientMessage.BATCH .. '","messages":['
+local BATCH_SUFFIX = "]}"
 
 local WebSocketClient = {}
 WebSocketClient.__index = WebSocketClient
 
-local function fragmentEnd(encoded, offset)
-	local last = math.min(offset + MESSAGE_FRAGMENT_BYTES - 1, #encoded)
+local function fragmentEnd(encoded, offset, size)
+	local limit = math.min(offset + size - 1, #encoded)
+	local last = limit
 	if last < #encoded then
 		local nextByte = string.byte(encoded, last + 1)
-		while nextByte and nextByte >= 0x80 and nextByte <= 0xBF do
+		while last >= offset and nextByte and nextByte >= 0x80 and nextByte <= 0xBF do
 			last -= 1
 			nextByte = string.byte(encoded, last + 1)
 		end
+	end
+	if last < offset then
+		-- Not valid UTF-8; split at the size limit rather than send nothing.
+		return limit
 	end
 	return last
 end
@@ -34,6 +44,8 @@ function WebSocketClient.new(url, logger)
 	self.connected = false
 	self.messageChunks = false
 	self.messageAcks = false
+	self.messageBatches = false
+	self.daemonProtocol = 1
 	self.messageHandlers = {}
 	self.closeHandlers = {}
 	self.errorHandlers = {}
@@ -76,7 +88,10 @@ function WebSocketClient:finishRequest(request, ok, err, releaseBytes)
 	if releaseBytes ~= false then
 		self.pendingBytes -= request.bytes
 	end
-	request.event:Fire()
+	-- Posted messages have nobody waiting on them.
+	if request.event then
+		request.event:Fire()
+	end
 end
 
 function WebSocketClient:finishWire(pending, err)
@@ -98,12 +113,14 @@ end
 function WebSocketClient:disconnect(reason, notifyError, notifyClose)
 	local socket = self.socket
 	local pendingWire = self.pendingWire
-	local activeRequest = self.activeRequest
+	local activeGroup = self.activeGroup
 	local queue, queueHead, queueTail = self.queue, self.queueHead, self.queueTail
 	self.socket = nil
 	self.connected = false
 	self.messageChunks = false
 	self.messageAcks = false
+	self.messageBatches = false
+	self.daemonProtocol = 1
 	self.generation += 1
 	local generation = self.generation
 	self.workerGeneration = nil
@@ -112,7 +129,7 @@ function WebSocketClient:disconnect(reason, notifyError, notifyClose)
 	end
 	self.connections = {}
 	self.pendingWire = nil
-	self.activeRequest = nil
+	self.activeGroup = nil
 	self.queue = {}
 	self.queueHead = 1
 	self.queueTail = 0
@@ -122,8 +139,10 @@ function WebSocketClient:disconnect(reason, notifyError, notifyClose)
 	if pendingWire then
 		self:finishWire(pendingWire, reason)
 	end
-	if activeRequest then
-		self:finishRequest(activeRequest, false, reason, false)
+	if activeGroup then
+		for _, request in ipairs(activeGroup) do
+			self:finishRequest(request, false, reason, false)
+		end
 	end
 	for index = queueHead, queueTail do
 		self:finishRequest(queue[index], false, reason, false)
@@ -200,6 +219,8 @@ function WebSocketClient:connect()
 				-- The handshake can queue this message before SyncSession handles it.
 				self.messageChunks = message.messageChunks == true
 				self.messageAcks = message.messageAcks == true
+				self.messageBatches = message.messageBatches == true
+				self.daemonProtocol = tonumber(message.protocol) or 1
 			end
 		end
 		for _, callback in ipairs(self.messageHandlers) do
@@ -317,48 +338,85 @@ function WebSocketClient:sendLogical(encoded, allowUnacknowledged, generation)
 	if #encoded <= MAX_MESSAGE_BYTES then
 		return self:sendWire(encoded, acknowledged, generation)
 	end
-	if not acknowledged or not self.messageChunks then
+	if not acknowledged or not self.messageChunks or self.daemonProtocol < 2 then
 		return false, "Daemon does not support acknowledged message fragments. Run npm run build, restart sutz, and reconnect."
 	end
-	-- Count boundaries without retaining a second copy of the entire message.
-	-- Each UTF-8 fragment is encoded and released before making the next one.
-	local total = 0
-	local offset = 1
-	while offset <= #encoded do
-		total += 1
-		offset = fragmentEnd(encoded, offset) + 1
-	end
+	-- Each UTF-8 fragment is encoded, sent and released before the next one is
+	-- made, so no second copy of the message is held. The last fragment says so
+	-- itself, which lets the fragment size adapt as escaping demands.
 	local messageId = HttpService:GenerateGUID(false)
-	offset = 1
-	for index = 1, total do
-		local last = fragmentEnd(encoded, offset)
-		local frame, frameError = self:encode({
-			type = Protocol.ClientMessage.MESSAGE_CHUNK,
-			messageId = messageId,
-			sequence = index - 1,
-			total = total,
-			data = string.sub(encoded, offset, last),
-		})
-		if not frame then
-			return false, frameError
+	local size = MESSAGE_FRAGMENT_BYTES
+	local offset = 1
+	local sequence = 0
+	while offset <= #encoded do
+		local last, frame
+		while true do
+			last = fragmentEnd(encoded, offset, size)
+			local frameError
+			frame, frameError = self:encode({
+				type = Protocol.ClientMessage.MESSAGE_CHUNK,
+				messageId = messageId,
+				sequence = sequence,
+				final = last >= #encoded,
+				data = string.sub(encoded, offset, last),
+			})
+			if not frame then
+				return false, frameError
+			end
+			if #frame <= MAX_MESSAGE_BYTES then
+				break
+			end
+			if size <= MIN_FRAGMENT_BYTES then
+				return false, "A message fragment cannot fit in one 48 KiB wire message."
+			end
+			size = math.max(MIN_FRAGMENT_BYTES, size // 2)
 		end
 		local sent, sendError = self:sendWire(frame, true, generation)
 		if not sent then
 			return false, sendError
 		end
 		offset = last + 1
+		sequence += 1
 	end
 	return true
 end
 
+function WebSocketClient:takeRequest()
+	local request = self.queue[self.queueHead]
+	self.queue[self.queueHead] = nil
+	self.queueHead += 1
+	return request
+end
+
 function WebSocketClient:runQueue(generation)
 	while self.generation == generation and self.connected and self.queueHead <= self.queueTail do
-		local request = self.queue[self.queueHead]
-		self.queue[self.queueHead] = nil
-		self.queueHead += 1
-		self.activeRequest = request
+		local first = self:takeRequest()
+		local group = { first }
+		local encoded = first.encoded
+		-- Everything already waiting behind this message rides in the same wire
+		-- message, up to the size limit: one round trip for the whole group
+		-- instead of one per message.
+		if self.messageBatches and self.messageAcks and not first.allowUnacknowledged then
+			local size = #BATCH_PREFIX + #encoded + #BATCH_SUFFIX
+			while size <= MAX_MESSAGE_BYTES and self.queueHead <= self.queueTail do
+				local nextRequest = self.queue[self.queueHead]
+				if nextRequest.allowUnacknowledged or size + 1 + #nextRequest.encoded > MAX_MESSAGE_BYTES then
+					break
+				end
+				size += 1 + #nextRequest.encoded
+				table.insert(group, self:takeRequest())
+			end
+			if #group > 1 then
+				local parts = table.create(#group)
+				for index, request in ipairs(group) do
+					parts[index] = request.encoded
+				end
+				encoded = BATCH_PREFIX .. table.concat(parts, ",") .. BATCH_SUFFIX
+			end
+		end
+		self.activeGroup = group
 		local completed, sent, err = pcall(function()
-			return self:sendLogical(request.encoded, request.allowUnacknowledged, generation)
+			return self:sendLogical(encoded, first.allowUnacknowledged, generation)
 		end)
 		if not completed then
 			err = "Could not send WebSocket message: " .. tostring(sent)
@@ -371,8 +429,12 @@ function WebSocketClient:runQueue(generation)
 			self:disconnect(err or "Could not send WebSocket message.", true, false)
 			return
 		end
-		self.activeRequest = nil
-		self:finishRequest(request, true)
+		self.activeGroup = nil
+		for _, request in ipairs(group) do
+			-- A sender resumed by an earlier request may have closed or reconnected
+			-- this client, which already reset the byte count.
+			self:finishRequest(request, true, nil, self.generation == generation)
+		end
 	end
 	if self.workerGeneration == generation then
 		self.workerGeneration = nil
@@ -382,7 +444,7 @@ function WebSocketClient:runQueue(generation)
 	end
 end
 
-function WebSocketClient:enqueue(encoded, allowUnacknowledged)
+function WebSocketClient:enqueue(encoded, allowUnacknowledged, wait)
 	if not self.connected or not self.socket then
 		return false, "Daemon connection is closed."
 	end
@@ -398,8 +460,10 @@ function WebSocketClient:enqueue(encoded, allowUnacknowledged)
 		encoded = encoded,
 		bytes = #encoded,
 		allowUnacknowledged = allowUnacknowledged,
-		event = Instance.new("BindableEvent"),
 	}
+	if wait then
+		request.event = Instance.new("BindableEvent")
+	end
 	self.pendingBytes += request.bytes
 	self.queueTail += 1
 	self.queue[self.queueTail] = request
@@ -409,6 +473,9 @@ function WebSocketClient:enqueue(encoded, allowUnacknowledged)
 		task.spawn(function()
 			self:runQueue(generation)
 		end)
+	end
+	if not wait then
+		return true, nil, request.bytes
 	end
 	if not request.done then
 		request.event.Event:Wait()
@@ -420,10 +487,11 @@ function WebSocketClient:enqueue(encoded, allowUnacknowledged)
 	return false, request.error
 end
 
--- Both entry points queue complete logical messages. Yielding for fragment
--- acknowledgements cannot interleave a second script or a control message.
+-- send and sendEncoded queue a complete logical message and wait until the
+-- daemon has acknowledged it. Yielding for fragment acknowledgements cannot
+-- interleave a second script or a control message.
 function WebSocketClient:sendEncoded(encoded)
-	return self:enqueue(encoded, false)
+	return self:enqueue(encoded, false, true)
 end
 
 function WebSocketClient:send(message)
@@ -431,7 +499,33 @@ function WebSocketClient:send(message)
 	if not encoded then
 		return false, err
 	end
-	return self:enqueue(encoded, type(message) == "table" and message.type == Protocol.ClientMessage.HELLO)
+	return self:enqueue(encoded, type(message) == "table" and message.type == Protocol.ClientMessage.HELLO, true)
+end
+
+-- post queues a message in order and returns at once, without yielding. The
+-- caller's bookkeeping and the message therefore always change together, and
+-- messages posted while another is in flight are sent as one batch.
+function WebSocketClient:post(message)
+	local encoded, err = self:encode(message)
+	if not encoded then
+		return false, err
+	end
+	return self:enqueue(encoded, false, false)
+end
+
+-- Yield until at most `limit` encoded bytes are still waiting to be
+-- acknowledged. Returns false if the connection went away meanwhile.
+function WebSocketClient:waitForDrain(limit)
+	local generation = self.generation
+	limit = limit or 0
+	while self.connected and self.generation == generation and self.pendingBytes > limit do
+		task.wait()
+	end
+	return self.connected and self.generation == generation
+end
+
+function WebSocketClient:flush()
+	return self:waitForDrain(0)
 end
 
 function WebSocketClient:close()

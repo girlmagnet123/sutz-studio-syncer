@@ -12,15 +12,19 @@ Studio sends:
 - `snapshotStart` (`snapshotId`)
 - `snapshotChunk` (`snapshotId`, zero-based `sequence`, `instances`)
 - `snapshotEnd` (`snapshotId`, `chunks`, `instanceCount`)
-- `messageChunk` (`messageId`, zero-based `sequence`, `total`, UTF-8 `data`)
+- `messageChunk` (`messageId`, zero-based `sequence`, `final`, UTF-8 `data`)
+- `batch` (`messages`: complete messages, applied in order under one acknowledgement)
 - `scriptChanged`
 - `instanceChanged`
+- `instanceMoved` (`guid`, `path`: a rename or move of a script the daemon already holds)
 - `instanceRemoved`
+- `patchApplied` (`guid`, `ok`: answer to a `patchScript`, in order with other messages)
+- `digest` (`count`, `hash`: summary of every script announced to the daemon)
 - `pong`
 
 Daemon sends:
 
-- `requestSnapshot` (`snapshotBatches: true`, `messageChunks: true`, and `messageAcks: true` capabilities required)
+- `requestSnapshot` (`protocol: 2` required, with `snapshotBatches`, `messageChunks`, `messageAcks` and `messageBatches`; also sent again whenever the daemon wants a resync)
 - `messageAck` (`sequence`, matching the wire message's `transportSequence`)
 - `snapshotAck` (`snapshotId`, `sequence`: -1 for start, chunk sequence, or chunk count for end)
 - `snapshotError` (`snapshotId`, `error`)
@@ -40,7 +44,7 @@ snapshots use the script index, with additions/removals maintained by live event
 
 The plugin walks the instance tree and encodes metadata in batches of at most 200 records and 48 KiB minus a 64-byte transport-field reserve. The complete UTF-8 JSON wire message stays below 48 KiB. It never constructs a complete snapshot JSON string. Each batch waits for the daemon's acknowledgement, with a 30-second timeout, before sending the next one. A single record that cannot fit reports its path and size instead of silently omitting it.
 
-The daemon commits only after `snapshotEnd` validates every batch and count. An incomplete or rejected metadata transfer does not prune the previously synced files. Script sources are sent individually after that acknowledgement. Any individual JSON message over 48 KiB is sent as ordered `messageChunk` frames with at most 4 KiB of UTF-8 data each; the daemon reconstructs and parses that individual message only when all fragments arrive. This keeps every outgoing frame under 48 KiB even when JSON escaping makes a script larger than 64 KiB. A single exceptionally large script still has its own runtime string and memory limits; the full snapshot is never reassembled into one string. Changes made while syncing are coalesced by instance and replayed from their current state after the snapshot.
+The daemon commits only after `snapshotEnd` validates every batch and count. An incomplete or rejected metadata transfer does not prune the previously synced files. Script sources are queued after that acknowledgement and packed into `batch` wire messages of up to 48 KiB. Any individual JSON message over 48 KiB is sent as ordered `messageChunk` frames with up to 16 KiB of UTF-8 data each (halved if escaping would push a frame past the wire limit), the last one marked `final`; the daemon reconstructs and parses that individual message only when all fragments arrive. This keeps every outgoing frame under 48 KiB even when JSON escaping makes a script larger than 64 KiB. A single exceptionally large script still has its own runtime string and memory limits; the full snapshot is never reassembled into one string. Changes made while syncing are coalesced by instance and replayed from their current state after the snapshot.
 
 Update both the plugin and daemon for this protocol, run `npm run build` in the daemon directory, restart `sutz`, and reload the updated plugin in Studio. The plugin reports an old daemon without batch support instead of falling back to an unbounded snapshot.
 
@@ -52,6 +56,24 @@ interleaving with live edits. Pending encoded messages have a 64 MiB limit. Nati
 errors, closure, and ACK timeout fail active and queued senders and disconnect their
 event handlers. A transport ACK confirms receipt; `snapshotAck` retains its separate
 snapshot-validation role. Both sides must be updated to enable this behavior.
+
+## Live changes
+
+Scripts are tracked by debug id. When a tracked script (or an ancestor) is
+renamed, moved or removed, the change is coalesced until the tree settles and
+then handled in one non-yielding step: read the script's state, update this
+session's record of what the daemon knows, queue the message. Removals are
+queued before additions and moves. A script the daemon already holds is sent as
+a path-only `instanceMoved`.
+
+Changes written into Studio from a file are applied one at a time, in order.
+The change signal such a write causes is recognised by its source and not sent
+back, so it cannot overwrite a newer save of the same file.
+
+After each burst, and every `AUDIT_INTERVAL` seconds while idle, the session
+re-checks every tracked script against what it told the daemon and then sends a
+`digest`. If the connection drops it reconnects with backoff and resyncs with
+a full snapshot.
 
 `npm run build:plugin` packages these sources using the installed `.rbxmx` as the
 template for Fusion and other assets, producing `dist/SutzStudioSyncerPlugin.rbxmx`.
