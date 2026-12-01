@@ -14,8 +14,10 @@ local function getPath(instance)
 	local path = {}
 	local current = instance
 
+	-- Collect leaf-to-root, then reverse once: O(depth) instead of shifting the
+	-- whole array for every ancestor.
 	while current and current ~= game do
-		table.insert(path, 1, current.Name)
+		table.insert(path, current.Name)
 		current = current.Parent
 	end
 
@@ -23,7 +25,24 @@ local function getPath(instance)
 		return nil
 	end
 
+	local count = #path
+	for index = 1, count // 2 do
+		path[index], path[count - index + 1] = path[count - index + 1], path[index]
+	end
+
 	return path
+end
+
+-- FNV-1a over the bytes of `text`. The daemon computes the same value.
+local function fnv1a(text)
+	local hash = 2166136261
+	for index = 1, #text do
+		hash = bit32.bxor(hash, string.byte(text, index))
+		-- hash * 16777619 (2^24 + 403) modulo 2^32, split so every intermediate
+		-- value stays exact in a double.
+		hash = (hash * 403 + bit32.lshift(hash, 24)) % 4294967296
+	end
+	return hash
 end
 
 local function isIncluded(instance)
@@ -66,6 +85,13 @@ end
 
 function StudioScanner.getPath(instance)
 	return getPath(instance)
+end
+
+-- One element of the sync digest: which script, and where it lives. Studio and
+-- the daemon each XOR these together, so comparing two numbers shows whether
+-- they agree on the whole set of scripts.
+function StudioScanner.recordDigest(guid, className, path)
+	return fnv1a(guid .. "\0" .. className .. "\0" .. table.concat(path, "\0"))
 end
 
 function StudioScanner.toRecord(instance, includeSource)

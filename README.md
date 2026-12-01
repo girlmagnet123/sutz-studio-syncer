@@ -18,7 +18,7 @@ It can:
 - Create a Studio toolbar button.
 - Connect to `ws://127.0.0.1:8181`.
 - Send an initial Studio snapshot.
-- Send script, instance, and removal messages.
+- Send script, instance, move, and removal messages, and reconnect on its own if the daemon restarts.
 - Receive `patchScript` messages and apply source through `ScriptEditorService`.
 
 The daemon can:
@@ -119,10 +119,12 @@ reassembles the whole place into a JSON string. It only removes stale sync files
 after every batch and the final record count have been received successfully.
 Interrupted or invalid metadata transfers leave the previous synced files intact.
 
-Update both the daemon and the Studio plugin together. An older daemon that does
-not support batches is rejected with an update message. Script sources are sent
-individually after the metadata transfer. Individual updates larger than 48 KiB
-are split into UTF-8-safe `messageChunk` envelopes before being sent; the daemon
+Update both the daemon and the Studio plugin together. An older daemon is
+rejected with an update message. Script sources follow the metadata transfer;
+they are queued without waiting on each one, so many scripts share every
+48 KiB `batch` wire message instead of costing one round trip apiece.
+Individual updates larger than 48 KiB are split into UTF-8-safe `messageChunk`
+envelopes of up to 16 KiB (smaller if escaping demands it); the daemon
 reassembles only that one update, never the entire place snapshot. This also keeps
 large script messages out of the WebSocket 64-bit payload-length encoding.
 
@@ -130,7 +132,8 @@ Every outgoing wire message after the initial hello now also waits for a
 `messageAck` from the daemon. The 64-byte reserve keeps the added transport sequence
 inside the 48 KiB limit. Only one wire message is outstanding at a time, including
 fragments of large script sources. A single worker keeps logical messages ordered,
-so live edits cannot interleave with a fragmented source while waiting. Pending
+so live edits cannot interleave with a fragmented source while waiting. Messages
+that queue up behind the outstanding one are sent together as one `batch`. Pending
 encoded messages are capped at 64 MiB, and a 30-second ACK timeout closes the
 connection and releases waiting senders. Native socket errors are forwarded to
 the plugin UI. `Send()` returning successfully only queues data in Roblox; the
@@ -141,8 +144,10 @@ capability. The daemon still accepts older plugins, but they retain their old se
 behavior. Transport ACKs do not replace snapshot validation or mean a complete
 snapshot has committed.
 
-Run `npm test` to build and run the transport regression checks, including an
-11.4 MiB Unicode script transfer and malformed-frame recovery. The separate
+Run `npm test` to build and run the regression checks: the transport checks
+(including an 11.4 MiB Unicode script transfer and malformed-frame recovery) and
+the sync-folder checks in `scripts/check-sync-index.mjs` (deletes, renames,
+duplicates, case-only renames, pruning, batches, digests and error recovery). The separate
 `scripts/check-plugin-flow-control.luau` harness exercises the plugin with mocked
 sockets in Studio Edit mode, without networking or a play session.
 
@@ -155,7 +160,59 @@ Studio using their path and suffix:
 - `sync/StarterPlayer/StarterPlayerScripts/MyClient.client.luau` creates a `LocalScript`.
 - `sync/ReplicatedStorage/Modules/MyModule.luau` creates a `ModuleScript`.
 
-Missing intermediate folders are created as `Folder` instances. A Studio
-snapshot is still authoritative: each manual snapshot removes files from the
-sync folder when they no longer exist in Studio, keeping the folder 1:1 with
-the current Studio tree.
+Missing intermediate folders are created as `Folder` instances. Local files
+are only pushed once the connection's first snapshot has been committed, so a
+file left over from an earlier session cannot bring back a script that was
+deleted in Studio.
+
+## Keeping the folder 1:1 with Studio
+
+Studio is the source of truth. The daemon keeps one index of what Studio has:
+
+- `guid -> script` (class, path, source), and
+- `file -> scripts that map to it`, in arrival order; the first one owns the file.
+
+Every message updates those two maps and then brings the one or two affected
+files in line with their owner, or deletes them when nothing owns them. That
+step is idempotent, costs O(1) map work plus O(path depth) filesystem work, and
+is the only code that writes or deletes. Consequences:
+
+- **Deletes and renames always land**, including during a snapshot. A path-only
+  `instanceMoved` renames the file without resending its source.
+- **Two scripts with the same name in one parent** share one file. It follows
+  the first script; deleting or renaming the other leaves it alone, and if the
+  first goes away the next one takes the file over. The daemon logs a warning.
+- **Case-only renames** (`foo` to `Foo`, or a folder) rename in place on
+  Windows and macOS instead of deleting the file.
+- **Identical content is never rewritten**, so a reconnect does not touch
+  modification times or wake editors and language servers.
+- **Unchanged files are confirmed with a stat, not a read.** The daemon
+  remembers the size, modification time and content hash of every file it has
+  confirmed, and saves that to `.sutz-cache.json` in the sync folder so a
+  freshly started daemon benefits too. A file whose size or time differs is
+  read and compared as usual; deleting the cache file only costs speed.
+- **A tracked file deleted locally is put back** while Studio is connected.
+- **A snapshot prunes only stale `.luau` files and the folders they leave
+  empty.** Other files and anything starting with a dot (`.git`, notes) are
+  never touched. `sutz` refuses to start when `SUTZ_SYNC_DIR` is the folder it
+  runs in or one above it; set `SUTZ_ALLOW_UNSAFE_SYNC_DIR=1` to override.
+- **Errors do not stop the daemon.** A locked or blocked file is retried with
+  backoff; a message that cannot be applied triggers a fresh snapshot.
+
+Three mechanisms keep the two sides from drifting apart unnoticed:
+
+1. **Digest.** Studio and the daemon each keep a script count and the XOR of a
+   32-bit hash of every script's (guid, class, path), updated in O(1) per
+   change. After each burst of changes the plugin sends its pair; if the
+   daemon's differs it requests a fresh snapshot.
+2. **Audit.** Before each digest, and every 30 seconds while idle, the plugin
+   re-checks every tracked script against what it told the daemon. A removal,
+   rename or move whose event never arrived is found and sent then. This is
+   O(tracked scripts) and never walks unrelated instances.
+3. **Reconnect.** If the connection drops, the plugin reconnects with backoff
+   (1, 2, 4, 8, then every 15 seconds) and starts with a full snapshot, so
+   nothing that changed in the meantime is missed. It stops retrying after
+   three connections in a row fail before a snapshot completes.
+
+File names: characters Windows forbids become `_`, as do trailing dots and
+spaces and a leading dot; Windows device names such as `con` get a `_` prefix.

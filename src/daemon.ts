@@ -4,14 +4,24 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { WebSocket, WebSocketServer } from "ws";
-import { FileWriter } from "./fileWriter.js";
 import {
   ClientMessageType,
+  PROTOCOL_VERSION,
   ServerMessageType,
+  isScriptClassName,
   type ClientMessage,
   type ServerMessage,
   type StudioInstanceRecord,
 } from "./protocol.js";
+import { SyncIndex } from "./syncIndex.js";
+
+// Large enough for any fragment a plugin sends; the wire limit is 48 KiB.
+const MAX_CHUNK_DATA_BYTES = 48 * 1024;
+const FILE_EVENT_DEBOUNCE_MS = 120;
+const RESYNC_COOLDOWN_MS = 2000;
+const MAX_DIGEST_FAILURES = 3;
+// A patch nobody answers (a plugin that stalled) stops counting after this long.
+const PATCH_ANSWER_TIMEOUT_MS = 10_000;
 
 export interface DaemonOptions {
   port: number;
@@ -30,7 +40,8 @@ interface PendingSnapshot {
 interface PendingMessage {
   socket: WebSocket;
   id: string;
-  total: number;
+  // Null when the plugin marks the last fragment instead of counting them.
+  total: number | null;
   bytes: number;
   parts: string[];
 }
@@ -43,20 +54,31 @@ export class SutzDaemon {
   private httpServer: Server | null = null;
   private socketServer: WebSocketServer | null = null;
   private studioClient: WebSocket | null = null;
-  private instances = new Map<string, StudioInstanceRecord>();
   private pendingSnapshot: PendingSnapshot | null = null;
   private pendingMessage: PendingMessage | null = null;
-  private fileWriter: FileWriter;
+  private readonly index: SyncIndex;
   private fileWatcher: fs.FSWatcher | null = null;
-  private readonly guidToFilePath = new Map<string, string>();
-  private readonly filePathToGuid = new Map<string, string>();
   private readonly pendingFileTimers = new Map<string, NodeJS.Timeout>();
+  // Local files are only pushed to Studio once this connection has committed
+  // a snapshot; before that, a leftover file could resurrect a deleted script.
+  private snapshotCommitted = false;
+  // Sources still expected after a metadata-only snapshot (keeps the log short).
+  private pendingSources = 0;
+  private receivedSources = 0;
+  private digestFailures = 0;
+  private clientProtocol = 1;
+  // guid -> patches sent to Studio that it has not answered yet. A source
+  // Studio sends for such a script was read before the patch landed, and the
+  // patch is about to replace it, so it must not overwrite the newer file.
+  private readonly unansweredPatches = new Map<string, { count: number; expires: number }>();
+  private lastResyncAt = 0;
+  private resyncTimer: NodeJS.Timeout | null = null;
 
   public constructor(options: DaemonOptions) {
     this.port = options.port;
     this.host = options.host;
     this.portScanCount = Math.max(1, options.portScanCount ?? 10);
-    this.fileWriter = new FileWriter({ rootDir: options.syncDir });
+    this.index = new SyncIndex({ rootDir: options.syncDir });
   }
 
   public getPort(): number {
@@ -68,7 +90,7 @@ export class SutzDaemon {
       return;
     }
 
-    this.fileWriter.ensureRoot();
+    this.index.ensureRoot();
     this.startFileWatcher();
 
     this.httpServer = createServer((request, response) => {
@@ -105,7 +127,7 @@ export class SutzDaemon {
     });
 
     console.log(`Sutz daemon listening on ws://${this.host}:${this.boundPort}`);
-    console.log(`Sync folder: ${path.relative(process.cwd(), this.fileWriter.getRootDir()) || "."}`);
+    console.log(`Sync folder: ${path.relative(process.cwd(), this.index.getRootDir()) || "."}`);
   }
 
   // Bind to the requested port, scanning upward if it is already in use so that
@@ -127,7 +149,9 @@ export class SutzDaemon {
 
         const onListening = (): void => {
           server.off("error", onError);
-          resolve(candidate);
+          // Port 0 asks the OS for any free port; report the one it chose.
+          const address = server.address();
+          resolve(address && typeof address === "object" ? address.port : candidate);
         };
 
         server.once("error", onError);
@@ -144,6 +168,8 @@ export class SutzDaemon {
     this.pendingMessage = null;
     this.send({ type: ServerMessageType.Disconnect });
     this.stopFileWatcher();
+    this.cancelResync();
+    this.index.dispose();
 
     if (this.studioClient) {
       this.studioClient.close();
@@ -204,7 +230,7 @@ export class SutzDaemon {
     socket.on("close", () => {
       this.discardSnapshot(socket);
       if (this.studioClient === socket) {
-        this.studioClient = null;
+        this.releaseStudio();
         console.log("Studio disconnected.");
       }
     });
@@ -213,7 +239,7 @@ export class SutzDaemon {
       this.discardSnapshot(socket);
       this.logSocketError(error, offeredExtensions, socket.extensions, lastCompleteMessageBytes);
       if (this.studioClient === socket) {
-        this.studioClient = null;
+        this.releaseStudio();
       }
       socket.close();
     });
@@ -221,6 +247,14 @@ export class SutzDaemon {
 
   private isPaired(): boolean {
     return this.studioClient?.readyState === WebSocket.OPEN;
+  }
+
+  private releaseStudio(): void {
+    this.studioClient = null;
+    this.snapshotCommitted = false;
+    this.pendingSources = 0;
+    this.unansweredPatches.clear();
+    this.cancelResync();
   }
 
   private logSocketError(
@@ -288,7 +322,11 @@ export class SutzDaemon {
         this.rejectMessageChunks(socket, "An individual message was interrupted before all its chunks arrived.");
         return;
       }
-      this.handleMessage(socket, message);
+      if (message.type === ClientMessageType.Batch) {
+        this.handleBatch(socket, message);
+      } else {
+        this.handleMessageSafely(socket, message);
+      }
     } finally {
       // A transport ACK bounds the plugin's outgoing queue. It confirms receipt
       // of this wire message; snapshotAck still determines snapshot validity.
@@ -299,20 +337,25 @@ export class SutzDaemon {
   }
 
   private receiveMessageChunk(socket: WebSocket, message: Extract<ClientMessage, { type: "messageChunk" }>): void {
+    const counted = message.total !== undefined;
     if (typeof message.messageId !== "string" || message.messageId.length === 0 || message.messageId.length > 128
       || !Number.isSafeInteger(message.sequence) || message.sequence < 0
-      || !Number.isSafeInteger(message.total) || message.total < 1
-      || message.sequence >= message.total || typeof message.data !== "string"
-      || message.data.length === 0 || Buffer.byteLength(message.data, "utf8") > 4096) {
+      || typeof message.data !== "string" || message.data.length === 0
+      || Buffer.byteLength(message.data, "utf8") > MAX_CHUNK_DATA_BYTES
+      || (counted
+        ? !Number.isSafeInteger(message.total) || (message.total as number) < 1
+          || message.sequence >= (message.total as number)
+        : typeof message.final !== "boolean")) {
       this.rejectMessageChunks(socket, "Invalid individual-message chunk.");
       return;
     }
+    const total = counted ? (message.total as number) : null;
     if (!this.pendingMessage && message.sequence === 0) {
-      this.pendingMessage = { socket, id: message.messageId, total: message.total, bytes: 0, parts: [] };
+      this.pendingMessage = { socket, id: message.messageId, total, bytes: 0, parts: [] };
     }
     const pending = this.pendingMessage;
     if (!pending || pending.socket !== socket || pending.id !== message.messageId
-      || pending.total !== message.total || pending.parts.length !== message.sequence) {
+      || pending.total !== total || pending.parts.length !== message.sequence) {
       this.rejectMessageChunks(socket, "Individual-message chunks arrived out of order.");
       return;
     }
@@ -322,7 +365,7 @@ export class SutzDaemon {
       return;
     }
     pending.parts.push(message.data);
-    if (pending.parts.length === pending.total) {
+    if (total === null ? message.final === true : pending.parts.length === total) {
       this.pendingMessage = null;
       // Only reassemble one individual source/update, never the entire snapshot.
       this.handleRawMessage(socket, pending.parts.join(""), false);
@@ -332,6 +375,37 @@ export class SutzDaemon {
   private rejectMessageChunks(socket: WebSocket, error: string): void {
     this.failSnapshot(socket, undefined, error);
     socket.close(1008, "Invalid individual-message chunks");
+  }
+
+  // A batch is several complete messages in one acknowledged wire message.
+  // They are applied in order; one bad item never drops the rest.
+  private handleBatch(socket: WebSocket, message: Extract<ClientMessage, { type: "batch" }>): void {
+    if (socket !== this.studioClient) return;
+    if (!Array.isArray(message.messages)) {
+      console.warn("Ignored a batch without messages from Studio.");
+      return;
+    }
+
+    for (const item of message.messages) {
+      if (!item || typeof item !== "object" || typeof item.type !== "string"
+        || item.type === ClientMessageType.Batch || item.type === ClientMessageType.MessageChunk
+        || item.type === ClientMessageType.Hello) {
+        console.warn("Ignored an invalid message inside a batch from Studio.");
+        continue;
+      }
+      this.handleMessageSafely(socket, item);
+    }
+  }
+
+  // Nothing Studio sends, and no filesystem error, may take the daemon down:
+  // a daemon that dies silently is how files end up lingering.
+  private handleMessageSafely(socket: WebSocket, message: ClientMessage): void {
+    try {
+      this.handleMessage(socket, message);
+    } catch (error) {
+      console.error(`Could not apply "${message.type}" from Studio:`, error);
+      this.requestResync(socket, `a "${message.type}" message could not be applied`);
+    }
   }
 
   private handleMessage(socket: WebSocket, message: ClientMessage): void {
@@ -351,13 +425,14 @@ export class SutzDaemon {
         }
 
         this.studioClient = socket;
+        this.snapshotCommitted = false;
+        this.pendingSources = 0;
+        this.digestFailures = 0;
+        this.clientProtocol = typeof message.protocolVersion === "number" ? message.protocolVersion : 1;
+        this.unansweredPatches.clear();
+        this.lastResyncAt = Date.now();
         console.log("Studio connected.");
-        this.sendTo(socket, {
-          type: ServerMessageType.RequestSnapshot,
-          snapshotBatches: true,
-          messageChunks: true,
-          messageAcks: true,
-        });
+        this.sendTo(socket, this.snapshotRequest());
         console.log(
           `Studio hello: ${message.client} protocol v${message.protocolVersion}`,
         );
@@ -433,43 +508,79 @@ export class SutzDaemon {
         break;
 
       case ClientMessageType.ScriptChanged:
-        {
-          const previousFilePath = this.guidToFilePath.get(message.guid);
-          const instance = {
-            guid: message.guid,
-            className: message.className,
-            name: message.path[message.path.length - 1] ?? "Script",
-            path: message.path,
-            source: message.source,
-          };
-          this.instances.set(message.guid, instance);
-          this.fileWriter.writeScript(instance);
-          this.indexSyncedScript(instance, previousFilePath);
+        if (!isGuid(message.guid) || !isScriptPath(message.path) || !isScriptClassName(message.className)
+          || typeof message.source !== "string") {
+          console.warn("Ignored an invalid scriptChanged message from Studio.");
+          break;
         }
-        console.log(`Script changed: ${message.path.join("/")}`);
+        this.applyRecord({
+          guid: message.guid,
+          className: message.className,
+          name: message.path[message.path.length - 1],
+          path: message.path,
+          source: message.source,
+        }, "Script changed");
         break;
 
       case ClientMessageType.InstanceChanged:
-        {
-          const previousFilePath = this.guidToFilePath.get(message.instance.guid);
-          this.instances.set(message.instance.guid, message.instance);
-          if (this.fileWriter.writeScript(message.instance)) {
-            this.indexSyncedScript(message.instance, previousFilePath);
-          } else {
-            this.forgetSyncedScript(message.instance.guid);
-          }
+        if (!isInstanceRecord(message.instance)) {
+          console.warn("Ignored an invalid instanceChanged message from Studio.");
+          break;
         }
-        console.log(`Instance changed: ${message.instance.path.join("/")}`);
+        if (!isScriptClassName(message.instance.className)) {
+          this.index.remove(message.instance.guid);
+          break;
+        }
+        this.applyRecord(message.instance, "Instance changed");
+        break;
+
+      case ClientMessageType.InstanceMoved:
+        if (!isGuid(message.guid) || !isScriptPath(message.path)) {
+          console.warn("Ignored an invalid instanceMoved message from Studio.");
+          break;
+        }
+        if (this.index.move(message.guid, message.path)) {
+          console.log(`Script moved: ${message.path.join("/")}`);
+        } else {
+          // Studio believes we hold a script we have never seen.
+          this.requestResync(socket, "Studio moved a script the sync folder does not know");
+        }
         break;
 
       case ClientMessageType.InstanceRemoved:
-        this.instances.delete(message.guid);
-        this.fileWriter.remove(message.guid);
-        this.forgetSyncedScript(message.guid);
-        console.log(`Instance removed: ${message.guid}`);
+        if (!isGuid(message.guid)) {
+          console.warn("Ignored an invalid instanceRemoved message from Studio.");
+          break;
+        }
+        {
+          const removed = this.index.get(message.guid);
+          if (removed && this.index.remove(message.guid)) {
+            console.log(`Script removed: ${removed.path.join("/")}`);
+          }
+        }
+        break;
+
+      case ClientMessageType.PatchApplied:
+        if (!isGuid(message.guid)) break;
+        {
+          const waiting = this.unansweredPatches.get(message.guid);
+          if (waiting && waiting.count > 1) {
+            waiting.count -= 1;
+          } else {
+            this.unansweredPatches.delete(message.guid);
+          }
+          if (message.ok !== true) {
+            console.warn(`Studio could not apply a local edit to ${this.index.get(message.guid)?.path.join("/") ?? message.guid}; the file and Studio differ until either changes.`);
+          }
+        }
+        break;
+
+      case ClientMessageType.Digest:
+        this.checkDigest(socket, message.count, message.hash);
         break;
 
       case ClientMessageType.CopyToClipboard:
+        if (typeof message.text !== "string") break;
         void this.copyToClipboard(socket, message.text, message.requestId);
         break;
 
@@ -497,26 +608,113 @@ export class SutzDaemon {
     this.sendTo(socket, { type: ServerMessageType.SnapshotAck, snapshotId, sequence });
   }
 
+  private snapshotRequest(): ServerMessage {
+    return {
+      type: ServerMessageType.RequestSnapshot,
+      protocol: PROTOCOL_VERSION,
+      snapshotBatches: true,
+      messageChunks: true,
+      messageAcks: true,
+      messageBatches: true,
+    };
+  }
+
+  private applyRecord(record: StudioInstanceRecord, label: string): void {
+    const known = this.index.get(record.guid);
+
+    const waiting = this.unansweredPatches.get(record.guid);
+    if (waiting && known?.source !== undefined) {
+      if (Date.now() < waiting.expires) {
+        // Read in Studio before our patch landed there: keep the patched source
+        // (and the file), but still honour the path this record reports.
+        record = { ...record, source: known.source };
+      } else {
+        this.unansweredPatches.delete(record.guid);
+      }
+    }
+
+    const initialSource = this.pendingSources > 0 && known !== undefined && known.source === undefined;
+    this.index.upsert(record);
+
+    // The sources that follow a snapshot are summarised in one line.
+    if (initialSource) {
+      this.pendingSources -= 1;
+      this.receivedSources += 1;
+      if (this.pendingSources === 0) {
+        console.log(`Received ${this.receivedSources} script source(s); sync folder is up to date.`);
+      }
+      return;
+    }
+    console.log(`${label}: ${record.path.join("/")}`);
+  }
+
   private commitSnapshot(instances: Map<string, StudioInstanceRecord>): void {
     // Keep records as objects: never concatenate batches into one giant JSON string.
     // Pruning happens exactly once, after the complete snapshot has been validated.
-    const written = this.fileWriter.writeSnapshot(instances.values());
-    this.instances = instances;
-    this.guidToFilePath.clear();
-    this.filePathToGuid.clear();
-    let scriptCount = 0;
-    let sourceCount = 0;
+    let awaitingSource = 0;
     for (const instance of instances.values()) {
-      this.indexSyncedScript(instance);
-      if (this.isScript(instance)) scriptCount += 1;
-      if (typeof instance.source === "string") sourceCount += 1;
+      if (isScriptClassName(instance.className) && typeof instance.source !== "string") {
+        awaitingSource += 1;
+      }
     }
-    if (sourceCount === 0 && scriptCount > 0) {
-      console.log(`Snapshot indexed ${scriptCount} script path(s); waiting for script sources.`);
-    } else {
-      console.log(`Wrote ${written} script file(s) to sync folder.`);
+
+    const result = this.index.replaceAll(instances.values());
+    this.snapshotCommitted = true;
+    this.unansweredPatches.clear();
+    this.pendingSources = awaitingSource;
+    this.receivedSources = 0;
+
+    console.log(
+      `Snapshot received: ${result.scripts} script(s); removed ${result.pruned} stale file(s).`
+        + (awaitingSource > 0 ? ` Waiting for ${awaitingSource} script source(s).` : ""),
+    );
+  }
+
+  // Studio and the daemon each keep a count and an XOR of per-script hashes.
+  // If they ever disagree, an event was lost somewhere: ask for a fresh
+  // snapshot instead of leaving a file lingering.
+  private checkDigest(socket: WebSocket, count: unknown, hash: unknown): void {
+    if (this.pendingSnapshot || typeof count !== "number" || typeof hash !== "number") {
+      return;
     }
-    console.log(`Snapshot received: ${instances.size} instances.`);
+
+    const mine = this.index.digest();
+    if (mine.count === count && mine.hash === hash) {
+      this.digestFailures = 0;
+      return;
+    }
+
+    this.digestFailures += 1;
+    if (this.digestFailures > MAX_DIGEST_FAILURES) {
+      if (this.digestFailures === MAX_DIGEST_FAILURES + 1) {
+        console.warn("Studio and the sync folder still disagree after repeated snapshots; automatic resync is paused for this connection.");
+      }
+      return;
+    }
+    this.requestResync(socket, `Studio reports ${count} script(s), the sync folder has ${mine.count}`);
+  }
+
+  private requestResync(socket: WebSocket, reason: string): void {
+    if (socket !== this.studioClient || this.pendingSnapshot || this.resyncTimer) {
+      return;
+    }
+
+    console.warn(`Requesting a fresh snapshot from Studio: ${reason}.`);
+    const delay = Math.max(0, this.lastResyncAt + RESYNC_COOLDOWN_MS - Date.now());
+    this.resyncTimer = setTimeout(() => {
+      this.resyncTimer = null;
+      if (socket !== this.studioClient) return;
+      this.lastResyncAt = Date.now();
+      this.sendTo(socket, this.snapshotRequest());
+    }, delay);
+    this.resyncTimer.unref();
+  }
+
+  private cancelResync(): void {
+    if (this.resyncTimer) {
+      clearTimeout(this.resyncTimer);
+      this.resyncTimer = null;
+    }
   }
 
   private send(message: ServerMessage): boolean {
@@ -543,16 +741,14 @@ export class SutzDaemon {
 
     try {
       this.fileWatcher = fs.watch(
-        this.fileWriter.getRootDir(),
+        this.index.getRootDir(),
         { recursive: true },
         (_, fileName) => {
           if (!fileName) {
             return;
           }
 
-          this.scheduleFilePatch(
-            path.join(this.fileWriter.getRootDir(), fileName.toString()),
-          );
+          this.scheduleFileEvent(path.join(this.index.getRootDir(), fileName.toString()));
         },
       );
 
@@ -576,13 +772,9 @@ export class SutzDaemon {
     this.pendingFileTimers.clear();
   }
 
-  private scheduleFilePatch(filePath: string): void {
-    const normalizedPath = this.normalizeFilePath(filePath);
-
-    if (
-      !this.filePathToGuid.has(normalizedPath) &&
-      !this.fileWriter.parseScriptFilePath(normalizedPath)
-    ) {
+  private scheduleFileEvent(filePath: string): void {
+    const normalizedPath = path.normalize(path.resolve(filePath));
+    if (!this.index.isManagedFile(normalizedPath)) {
       return;
     }
 
@@ -593,113 +785,100 @@ export class SutzDaemon {
 
     const timer = setTimeout(() => {
       this.pendingFileTimers.delete(normalizedPath);
-      this.patchStudioFromFile(normalizedPath);
-    }, 120);
+      try {
+        this.handleFileEvent(normalizedPath);
+      } catch (error) {
+        console.warn(`Could not process local change to ${this.display(normalizedPath)}:`, error);
+      }
+    }, FILE_EVENT_DEBOUNCE_MS);
 
     this.pendingFileTimers.set(normalizedPath, timer);
   }
 
-  private patchStudioFromFile(filePath: string): void {
-    const guid = this.filePathToGuid.get(filePath);
-    if (!guid) {
+  private handleFileEvent(filePath: string): void {
+    const entry = this.index.findByFile(filePath);
+    if (!entry) {
       this.upsertStudioFromFile(filePath);
       return;
     }
 
-    const instance = this.instances.get(guid);
-    if (!instance) {
-      this.forgetSyncedScript(guid);
+    // Studio's source for this script is still on its way and will land here.
+    if (entry.source === undefined) {
       return;
     }
 
-    if (!fs.existsSync(filePath)) {
+    // Most events are echoes of the daemon's own writes; a stat settles those.
+    if (this.index.isUnchanged(filePath)) {
       return;
     }
 
-    const source = fs.readFileSync(filePath, "utf8");
-    if (instance.source === source) {
+    const source = readTextFile(filePath);
+    if (source === undefined) {
+      // Deleted locally, but the script still exists in Studio, and Studio is
+      // the source of truth: put the file back.
+      if (this.isPaired() && !fs.existsSync(filePath)) {
+        this.index.restore(filePath);
+        console.log(`Restored ${this.display(filePath)}; the script still exists in Studio.`);
+      }
+      return;
+    }
+
+    if (source === entry.source) {
       return;
     }
 
     const sent = this.send({
       type: ServerMessageType.PatchScript,
-      guid,
+      guid: entry.guid,
       source,
     });
 
     if (!sent) {
-      console.warn(
-        `Local edit detected, but no Studio client is connected: ${path.relative(process.cwd(), filePath)}`,
-      );
+      console.warn(`Local edit detected, but no Studio client is connected: ${this.display(filePath)}`);
       return;
     }
 
-    instance.source = source;
-    console.log(`Patched Studio script from file: ${path.relative(process.cwd(), filePath)}`);
+    this.index.acceptLocalSource(entry, source);
+    if (this.clientProtocol >= 2) {
+      const waiting = this.unansweredPatches.get(entry.guid);
+      this.unansweredPatches.set(entry.guid, {
+        count: (waiting?.count ?? 0) + 1,
+        expires: Date.now() + PATCH_ANSWER_TIMEOUT_MS,
+      });
+    }
+    console.log(`Patched Studio script from file: ${this.display(filePath)}`);
   }
 
   private upsertStudioFromFile(filePath: string): void {
-    const scriptFile = this.fileWriter.parseScriptFilePath(filePath);
-    if (!scriptFile || !fs.existsSync(filePath)) {
+    const scriptFile = this.index.parseScriptFilePath(filePath);
+    if (!scriptFile) {
       return;
     }
 
-    const stat = fs.statSync(filePath);
-    if (!stat.isFile()) {
+    const source = readTextFile(filePath);
+    if (source === undefined) {
       return;
     }
 
-    const source = fs.readFileSync(filePath, "utf8");
-    const sent = this.send({
+    if (!this.isPaired()) {
+      console.warn(`Local script file detected, but no Studio client is connected: ${this.display(filePath)}`);
+      return;
+    }
+    if (!this.snapshotCommitted) {
+      return;
+    }
+
+    this.send({
       type: ServerMessageType.UpsertScript,
       path: scriptFile.path,
       className: scriptFile.className,
       source,
     });
-
-    if (!sent) {
-      console.warn(
-        `Local script file detected, but no Studio client is connected: ${path.relative(process.cwd(), filePath)}`,
-      );
-      return;
-    }
-
     console.log(`Sent local script file to Studio: ${scriptFile.path.join("/")}`);
   }
 
-  private indexSyncedScript(instance: StudioInstanceRecord, previousFilePath?: string): void {
-    if (!this.isScript(instance) || typeof instance.source !== "string") {
-      this.forgetSyncedScript(instance.guid);
-      return;
-    }
-
-    if (previousFilePath) {
-      this.filePathToGuid.delete(this.normalizeFilePath(previousFilePath));
-    }
-
-    const filePath = this.normalizeFilePath(this.fileWriter.getFilePath(instance));
-    this.guidToFilePath.set(instance.guid, filePath);
-    this.filePathToGuid.set(filePath, instance.guid);
-  }
-
-  private forgetSyncedScript(guid: string): void {
-    const filePath = this.guidToFilePath.get(guid);
-    if (filePath) {
-      this.filePathToGuid.delete(filePath);
-    }
-    this.guidToFilePath.delete(guid);
-  }
-
-  private normalizeFilePath(filePath: string): string {
-    return path.normalize(path.resolve(filePath));
-  }
-
-  private isScript(instance: StudioInstanceRecord): boolean {
-    return (
-      instance.className === "Script" ||
-      instance.className === "LocalScript" ||
-      instance.className === "ModuleScript"
-    );
+  private display(filePath: string): string {
+    return path.relative(process.cwd(), filePath) || filePath;
   }
 
   private async copyToClipboard(socket: WebSocket, text: string, requestId?: string): Promise<void> {
@@ -733,15 +912,32 @@ export class SutzDaemon {
   }
 }
 
+function isGuid(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0;
+}
+
+function isScriptPath(value: unknown): value is string[] {
+  return Array.isArray(value) && value.length > 0
+    && value.every((segment) => typeof segment === "string");
+}
+
 function isInstanceRecord(value: unknown): value is StudioInstanceRecord {
   if (!value || typeof value !== "object") return false;
   const record = value as StudioInstanceRecord;
-  return typeof record.guid === "string" && record.guid.length > 0
+  return isGuid(record.guid)
     && typeof record.className === "string"
     && typeof record.name === "string"
-    && Array.isArray(record.path) && record.path.length > 0
-    && record.path.every((segment) => typeof segment === "string")
+    && isScriptPath(record.path)
     && (record.source === undefined || typeof record.source === "string");
+}
+
+// Undefined when the path is missing or is not a readable file.
+function readTextFile(filePath: string): string | undefined {
+  try {
+    return fs.readFileSync(filePath, "utf8");
+  } catch {
+    return undefined;
+  }
 }
 
 interface ClipboardCommand {
