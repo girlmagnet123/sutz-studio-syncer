@@ -85,6 +85,14 @@ installed plugin, run `npm run build:plugin`. This writes
 Replace the installed local plugin with the generated file and restart Studio.
 Publishing to Roblox is only necessary when distributing the plugin to other users.
 
+To build and install in one step, run `npm run install:plugin`. It finds the installed
+plugin in `%LOCALAPPDATA%\Roblox\Plugins` (any `.rbxmx` whose plugin Script is named
+`SutzStudioSyncerPlugin`), builds the new version from it, backs up the old copy to
+`dist/plugin-backups/<timestamp>/`, removes it, and installs the new
+`SutzStudioSyncerPlugin.rbxmx`. Other plugins in that folder are left alone. If the build
+fails, nothing installed is touched. Restart Studio afterwards. To use a different
+plugins folder, run `powershell -File scripts/install-plugin.ps1 -PluginsDir <folder>`.
+
 ### WebSocket frame errors
 
 `WS_ERR_UNEXPECTED_RSV_1` means the receiver found an unexpected reserved/compression
