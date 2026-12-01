@@ -9,9 +9,13 @@ Protocol.ClientMessage = {
 	SNAPSHOT_CHUNK = "snapshotChunk",
 	SNAPSHOT_END = "snapshotEnd",
 	MESSAGE_CHUNK = "messageChunk",
+	BATCH = "batch",
 	SCRIPT_CHANGED = "scriptChanged",
 	INSTANCE_CHANGED = "instanceChanged",
+	INSTANCE_MOVED = "instanceMoved",
 	INSTANCE_REMOVED = "instanceRemoved",
+	PATCH_APPLIED = "patchApplied",
+	DIGEST = "digest",
 	COPY_TO_CLIPBOARD = "copyToClipboard",
 	PONG = "pong",
 }

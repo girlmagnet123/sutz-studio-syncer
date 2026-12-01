@@ -35,8 +35,8 @@ local function fixture(timeout)
 			table.insert(self.frames, { raw = raw, message = decoded })
 			if decoded.type == "hello" then
 				task.defer(function()
-					incoming:Fire(http:JSONEncode({ type = "requestSnapshot", snapshotBatches = true,
-						messageChunks = true, messageAcks = true }))
+					incoming:Fire(http:JSONEncode({ type = "requestSnapshot", protocol = 2, snapshotBatches = true,
+						messageChunks = true, messageAcks = true, messageBatches = true }))
 				end)
 			else
 				assert(self.pending == nil, "More than one wire message was outstanding")
@@ -66,7 +66,7 @@ local function fixture(timeout)
 		if message.type == "requestSnapshot" then client.messageChunks = true end
 	end)
 	assert(client:connect())
-	assert(client:send({ type = "hello", protocolVersion = 1, client = "mock" }))
+	assert(client:send({ type = "hello", protocolVersion = 2, client = "mock" }))
 	waitUntil(function() return client.messageAcks end, "capability negotiation")
 	local result = {
 		client = client, socket = sockets[1], sockets = sockets, errors = errors,
@@ -116,13 +116,41 @@ check("UTF-8 fragments wait for acknowledgements and concurrent logical sends st
 		assert(chunk.type == "messageChunk", "Logical messages interleaved")
 		id = id or chunk.messageId
 		assert(chunk.messageId == id and chunk.sequence == count, "Chunk order changed")
-		assert(#chunk.data <= 4096 and utf8.len(chunk.data), "Invalid UTF-8 fragment")
+		assert(#chunk.data <= 16 * 1024 and utf8.len(chunk.data), "Invalid UTF-8 fragment")
 		table.insert(parts, chunk.data)
 		count += 1
-		assert(chunk.total >= count)
+		assert(chunk.final == (index == #f.socket.frames - 1), "Only the last fragment is final")
 	end
 	assert(table.concat(parts) == original, "Large message contents changed")
 	assert(f.socket.frames[#f.socket.frames].message.type == "pong")
+	assert(#f.errors == 0)
+	f.cleanup()
+end)
+
+check("Messages posted behind an unacknowledged one travel as a single batch", function()
+	local f = fixture()
+	local first
+	task.spawn(function() first = { f.client:send({ type = "pong" }) } end)
+	waitUntil(function() return f.socket.pending ~= nil end, "first message")
+	for index = 1, 3 do
+		assert(f.client:post({ type = "instanceRemoved", guid = tostring(index) }), "post failed")
+	end
+	assert(#f.socket.frames == 2, "Posted messages were sent before the ACK")
+	f.socket:ack()
+	waitUntil(function() return #f.socket.frames == 3 end, "batch")
+	assert(first and first[1], "Waiting sender was not released")
+	local batch = f.socket.frames[3].message
+	assert(batch.type == "batch" and #batch.messages == 3, "Posted messages were not batched")
+	for index = 1, 3 do
+		assert(batch.messages[index].guid == tostring(index), "Batch order changed")
+	end
+	local drained
+	task.spawn(function() drained = f.client:flush() end)
+	task.wait()
+	assert(drained == nil, "flush returned before the batch was acknowledged")
+	f.socket:ack()
+	waitUntil(function() return drained ~= nil end, "flush")
+	assert(drained == true and f.client.pendingBytes == 0, "Queue did not drain")
 	assert(#f.errors == 0)
 	f.cleanup()
 end)

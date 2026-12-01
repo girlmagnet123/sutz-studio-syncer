@@ -1146,7 +1146,10 @@ function UI:onSessionStateChanged(running, errorMessage, url)
 		self:setStatus("Connected", COLORS.success)
 	elseif self.wasConnected then
 		self.wasConnected = false
-		if errorMessage and errorMessage ~= "" then
+		if self.session:isReconnecting() then
+			-- The connection dropped on its own; the session is getting it back.
+			self:setStatus("Reconnecting...", COLORS.accentSoft)
+		elseif errorMessage and errorMessage ~= "" then
 			self:setStatus("Disconnected", COLORS.danger)
 		else
 			self:setStatus("Disconnected", COLORS.muted)

@@ -21,15 +21,25 @@ local function debugLog(...)
 	end
 end
 
+-- While snapshot sources are streaming, let this many encoded bytes queue up
+-- before pausing, and resume once the daemon has caught up to the low mark.
+local SOURCE_BACKLOG_HIGH = 2 * 1024 * 1024
+local SOURCE_BACKLOG_LOW = 512 * 1024
+-- Longest stretch of snapshot work before yielding a frame back to Studio.
+local SLICE_SECONDS = 0.01
+-- Stop reconnecting automatically after this many connections in a row that
+-- dropped before a snapshot could complete.
+local MAX_UNSTABLE_DROPS = 3
+
 function SyncSession.new()
 	local self = setmetatable({}, SyncSession)
 
 	self.client = nil
 	self.running = false
+	self.connecting = false
 	self.connections = {}
 	self.guidToInstance = {}
 	self.instanceToGuid = {}
-	self.applyingPatch = false
 	self.lastError = nil
 	self.connectedUrl = nil
 	self.baseUrl = Config.WS_URL
@@ -37,11 +47,38 @@ function SyncSession.new()
 	self.stateHandlers = {}
 	self.snapshotBatches = false
 	self.snapshot = nil
+	-- Whether this connection has begun / finished its first snapshot. Until
+	-- one has begun, live changes are not sent: the snapshot reads the current
+	-- state of every script anyway.
+	self.snapshotStarted = false
+	self.snapshotCompleted = false
+	-- Set while many scripts are synced in one step, to log one line for all.
+	self.bulkSync = false
 	self.attachedInstances = {}
 	self.instanceAncestors = {}
 	self.ancestorWatchers = {}
 	self.pendingInstances = {}
 	self.flushScheduled = false
+
+	-- What the daemon has been told: guid -> hash of (guid, class, path), plus
+	-- the running count and XOR of those hashes. The daemon keeps the same
+	-- summary, so two numbers show whether both sides agree on the script set.
+	self.announced = {}
+	self.announcedCount = 0
+	self.announcedHash = 0
+	self.digestToken = 0
+
+	-- Source most recently written into a script from a file. A change signal
+	-- that still shows this source is our own write, not a Studio edit.
+	self.expectedSource = {}
+	-- File-to-Studio changes are applied one at a time, in arrival order.
+	self.inbox = {}
+	self.inboxRunning = false
+
+	self.autoReconnect = false
+	self.reconnectToken = 0
+	self.reconnectAttempt = 0
+	self.unstableDrops = 0
 
 	return self
 end
@@ -227,6 +264,114 @@ function SyncSession:indexInstance(instance)
 	return guid
 end
 
+-- Record that the daemon is being told about this script. Always called in
+-- the same step that queues the message, so the summary and the message
+-- stream can never drift apart.
+function SyncSession:announce(guid, hash)
+	local previous = self.announced[guid]
+	if previous == hash then
+		return
+	end
+	if previous then
+		self.announcedHash = bit32.bxor(self.announcedHash, previous)
+	else
+		self.announcedCount += 1
+	end
+	self.announced[guid] = hash
+	self.announcedHash = bit32.bxor(self.announcedHash, hash)
+end
+
+function SyncSession:forget(guid)
+	local previous = self.announced[guid]
+	if not previous then
+		return false
+	end
+	self.announced[guid] = nil
+	self.announcedCount -= 1
+	self.announcedHash = bit32.bxor(self.announcedHash, previous)
+	return true
+end
+
+function SyncSession:resetAnnounced()
+	self.announced = {}
+	self.announcedCount = 0
+	self.announcedHash = 0
+end
+
+-- Compare every tracked script with what the daemon was told about it. This
+-- does not rely on any change event having fired: a script that was removed,
+-- renamed or moved without this session noticing is found here and queued.
+-- O(tracked scripts), spread over frames; unrelated instances are never visited.
+function SyncSession:auditTracked(isCurrent)
+	local tracked = {}
+	for instance in pairs(self.attachedInstances) do
+		table.insert(tracked, instance)
+	end
+
+	-- Findings are kept aside until the whole pass has finished. An audit that
+	-- is superseded part-way leaves nothing behind for the next one to skip.
+	local stale = {}
+	local sliceStart = os.clock()
+	for _, instance in ipairs(tracked) do
+		if self.attachedInstances[instance] then
+			local record = StudioScanner.toRecord(instance, false)
+			local announced = self.announced[self.instanceToGuid[instance]]
+			if not record
+				or StudioScanner.recordDigest(record.guid, record.className, record.path) ~= announced then
+				table.insert(stale, instance)
+			end
+		end
+		if os.clock() - sliceStart > SLICE_SECONDS then
+			task.wait()
+			if not isCurrent() then
+				return 0
+			end
+			sliceStart = os.clock()
+		end
+	end
+	for _, instance in ipairs(stale) do
+		self.pendingInstances[instance] = true
+	end
+	return #stale
+end
+
+-- Once changes settle: audit the tracked scripts, then send the daemon the
+-- summary of what it should hold. If the daemon's own summary differs it asks
+-- for a fresh snapshot. Repeats on a slow heartbeat, so a missed event is
+-- corrected even when nothing else happens afterwards.
+function SyncSession:scheduleDigest(delay)
+	self.digestToken += 1
+	local token = self.digestToken
+	local client = self.client
+	task.delay(delay or Config.DIGEST_DELAY or 1, function()
+		local function isCurrent()
+			return token == self.digestToken and self.running and self.client == client
+				and self.snapshotCompleted and not self.snapshot
+		end
+		if not isCurrent() then
+			return
+		end
+
+		local stale = self:auditTracked(isCurrent)
+		if not isCurrent() then
+			return
+		end
+		if stale > 0 then
+			debugLog("Audit found", stale, "script(s) out of date; resyncing them.")
+			-- Sends the corrections and schedules the next digest.
+			self:flushPending(client)
+			return
+		end
+
+		client:post({
+			type = Protocol.ClientMessage.DIGEST,
+			count = self.announcedCount,
+			hash = self.announcedHash,
+		})
+		self:scheduleDigest(Config.AUDIT_INTERVAL or 30)
+	end)
+end
+
 function SyncSession:isSnapshotCurrent(state)
 	return self.running and self.client == state.client and state.client.connected
 		and self.snapshot == state and not state.cancelled and not state.error
@@ -243,7 +388,7 @@ function SyncSession:failSnapshot(state, reason)
 	self:emitActivity(self.lastError)
 	-- Closing also discards the daemon's incomplete transaction. It must not
 	-- prune files or accept live edits against a half-received snapshot.
-	self:stop()
+	self:connectionLost(true)
 	return false
 end
 
@@ -294,21 +439,25 @@ function SyncSession:reconcileSnapshot(state)
 	while next(state.dirtyInstances) do
 		local dirtyInstances = state.dirtyInstances
 		state.dirtyInstances = {}
-		local count = 0
+		self.bulkSync = true
 		for instance in pairs(dirtyInstances) do
 			if not self:isSnapshotCurrent(state) then
+				self.bulkSync = false
 				return false, state.error or "Snapshot cancelled."
 			end
-			local ok, err = self:syncInstance(instance, state.client)
-			if not ok then
-				return false, err or "Could not reconcile a script changed during snapshot."
-			end
-			count += 1
-			if count % 25 == 0 then
-				task.wait()
+			local synced, ok, err = pcall(self.syncInstance, self, instance, state.client, true)
+			if not synced or not ok then
+				self.bulkSync = false
+				return false, (if synced then err else ok) or "Could not reconcile a script changed during snapshot."
 			end
 		end
+		self.bulkSync = false
+		if state.client.pendingBytes > SOURCE_BACKLOG_HIGH and not state.client:waitForDrain(SOURCE_BACKLOG_LOW) then
+			return false, state.error or "Daemon connection is closed."
+		end
 	end
+	-- No yield between the last empty check above and the caller clearing
+	-- self.snapshot, so no event can fall between snapshot and live modes.
 	return self:isSnapshotCurrent(state), state.error
 end
 
@@ -316,10 +465,19 @@ function SyncSession:sendSnapshot()
 	if not self.running or not self.client then
 		return false
 	end
-	if not self.snapshotBatches or not self.client.messageChunks or not self.client.messageAcks then
-		self.lastError = "This daemon does not support snapshot batches and acknowledged message fragments. Run npm run build, restart sutz, and reconnect."
+	-- A closed socket has had its capabilities reset; that is a lost
+	-- connection, not an old daemon.
+	if not self.client.connected then
+		return false
+	end
+	if not self.snapshotBatches or not self.client.messageChunks or not self.client.messageAcks
+		or self.client.daemonProtocol < Config.PROTOCOL_VERSION then
+		self.lastError = "This daemon is older than the plugin. Run npm run build, restart sutz, and reconnect."
+		warn("[Sutz Syncer]", self.lastError)
 		self:emitActivity(self.lastError)
-		self:stop()
+		-- Retrying cannot fix a version mismatch.
+		self.autoReconnect = false
+		self:shutdown()
 		return false
 	end
 
@@ -333,6 +491,9 @@ function SyncSession:sendSnapshot()
 		totalBytes = 0,
 	}
 	self.snapshot = state
+	self.snapshotStarted = true
+	-- The daemon replaces everything it knows when this snapshot commits.
+	self:resetAnnounced()
 	local completed, result = pcall(function()
 		local ok, err = self:sendSnapshotStep(state, -1, {
 			type = Protocol.ClientMessage.SNAPSHOT_START,
@@ -409,6 +570,7 @@ function SyncSession:sendSnapshot()
 			end
 			table.insert(records, encoded)
 			recordBytes += #encoded
+			self:announce(record.guid, StudioScanner.recordDigest(record.guid, record.className, record.path))
 			return true
 		end
 		local scanned = true
@@ -436,35 +598,49 @@ function SyncSession:sendSnapshot()
 			return self:failSnapshot(state, err)
 		end
 
+		-- Sources are posted without waiting on each one, so the transport packs
+		-- many scripts into every 48 KiB round trip.
 		local scriptCount = 0
+		local sliceStart = os.clock()
 		for instance in pairs(scripts) do
 			if not self:isSnapshotCurrent(state) then
 				return self:failSnapshot(state, state.error or "Snapshot cancelled.")
 			end
 			local record = StudioScanner.toRecord(instance, true)
 			if record then
-				local sent, sendError, bytes = state.client:send({
+				local posted, postError = state.client:post({
 					type = Protocol.ClientMessage.SCRIPT_CHANGED,
 					guid = record.guid,
 					path = record.path,
 					className = record.className,
 					source = record.source,
 				})
-				if not sent then
-					return self:failSnapshot(state, sendError)
+				if not posted then
+					return self:failSnapshot(state, postError or "Could not queue a script source.")
 				end
 				scriptCount += 1
-				debugLog("Snapshot script:", table.concat(record.path, "/"), bytes, "bytes")
+				if state.client.pendingBytes > SOURCE_BACKLOG_HIGH
+					and not state.client:waitForDrain(SOURCE_BACKLOG_LOW) then
+					return self:failSnapshot(state, state.error or "Daemon connection is closed.")
+				end
 			end
-			if scriptCount % 25 == 0 then
+			if os.clock() - sliceStart > SLICE_SECONDS then
 				task.wait()
+				sliceStart = os.clock()
 			end
+		end
+		if not state.client:flush() then
+			return self:failSnapshot(state, state.error or "Daemon connection is closed.")
 		end
 		ok, err = self:reconcileSnapshot(state)
 		if not ok then
 			return self:failSnapshot(state, err or "Snapshot cancelled.")
 		end
 		self.snapshot = nil
+		self.snapshotCompleted = true
+		self.reconnectAttempt = 0
+		self.unstableDrops = 0
+		self:scheduleDigest()
 		log("Snapshot sent:", instanceCount, "script records in", sequence, "batches;", scriptCount, "sources")
 		self:emitActivity("Snapshot sent:", instanceCount, "script records in", sequence, "batches;", scriptCount,
 			"sources;", state.totalBytes, "metadata bytes")
@@ -541,6 +717,32 @@ function SyncSession:findOrCreateParent(path)
 	return current, nil
 end
 
+-- Changes coming from files yield while Studio applies them. Running them one
+-- at a time keeps two quick saves of the same file in the order they happened.
+function SyncSession:enqueueInbound(handler, message)
+	table.insert(self.inbox, { handler = handler, message = message, client = self.client })
+	if self.inboxRunning then
+		return
+	end
+	self.inboxRunning = true
+	task.spawn(function()
+		while #self.inbox > 0 do
+			local jobs = self.inbox
+			self.inbox = {}
+			for _, job in ipairs(jobs) do
+				if self.running and self.client == job.client then
+					local ok, err = pcall(job.handler, self, job.message)
+					if not ok then
+						warn("[Sutz Syncer] Could not apply a change from disk:", err)
+						self:emitActivity("Change from disk failed:", tostring(err))
+					end
+				end
+			end
+		end
+		self.inboxRunning = false
+	end)
+end
+
 function SyncSession:applyPatch(message)
 	local guid = message.guid
 	local source = message.source
@@ -549,26 +751,39 @@ function SyncSession:applyPatch(message)
 		return
 	end
 
+	-- Every patch is answered, in order with everything else Studio sends. The
+	-- daemon uses the answer to tell a Studio edit made before the patch landed
+	-- (which the patch has replaced) from one made after it.
+	local client = self.client
+	local function answer(applied)
+		if client and self.client == client then
+			client:post({ type = Protocol.ClientMessage.PATCH_APPLIED, guid = guid, ok = applied })
+		end
+	end
+
 	local instance = self.guidToInstance[guid]
 	if not instance or not StudioScanner.isScript(instance) then
 		warn("[Sutz Syncer] Cannot patch script; GUID not found:", guid)
+		answer(false)
 		return
 	end
 
-	self.applyingPatch = true
 	local ok, err = pcall(function()
 		ScriptEditorService:UpdateSourceAsync(instance, function()
+			-- Recorded at the moment of the write, so the change signal it causes
+			-- is recognised as ours whenever that signal happens to run.
+			self.expectedSource[instance] = source
 			return source
 		end)
 	end)
-	self.applyingPatch = false
+	answer(ok)
 
 	if ok then
 		self:markSnapshotDirty(instance)
-		warn(string.format("{Sutz Syncer} Updated: {%s}", instance:GetFullName()))
 		debugLog("Patched script:", instance:GetFullName())
 		self:emitActivity("Patched from file:", instance:GetFullName())
 	else
+		self.expectedSource[instance] = nil
 		warn("[Sutz Syncer] Failed to patch script:", err)
 		self:emitActivity("Patch failed:", tostring(err))
 	end
@@ -618,40 +833,45 @@ function SyncSession:upsertScript(message)
 	end
 
 	local created = false
-	self.applyingPatch = true
 	local ok, err = pcall(function()
 		if not instance then
-			instance = Instance.new(className)
-			instance.Name = scriptName
-			instance.Parent = parent
+			local newScript = Instance.new(className)
+			newScript.Name = scriptName
+			-- Give the script its source before it enters the tree, so the first
+			-- thing Studio reports about it already matches the file.
+			local assigned = pcall(function()
+				newScript.Source = source
+			end)
+			self.expectedSource[newScript] = source
+			newScript.Parent = parent
+			instance = newScript
 			created = true
+			if assigned then
+				return
+			end
 		end
 
 		ScriptEditorService:UpdateSourceAsync(instance, function()
+			self.expectedSource[instance] = source
 			return source
 		end)
 	end)
-	self.applyingPatch = false
 
 	if not ok then
+		if instance then
+			self.expectedSource[instance] = nil
+		end
 		warn("[Sutz Syncer] Failed to create script from file:", err)
 		self:emitActivity("Create from file failed:", tostring(err))
 		return
 	end
 
-	local record = StudioScanner.toRecord(instance, true)
-	if record then
-		self:attachInstance(instance)
-		self:refreshAncestorWatchers(instance)
-		if not self:markSnapshotDirty(instance) then
-			self:send({
-				type = Protocol.ClientMessage.SCRIPT_CHANGED,
-				guid = record.guid,
-				path = record.path,
-				className = record.className,
-				source = record.source,
-			})
-		end
+	-- Tell the daemon which script now backs that file, with its final source.
+	self:attachInstance(instance)
+	self:refreshAncestorWatchers(instance)
+	if not self:markSnapshotDirty(instance) then
+		self:syncInstance(instance, self.client, true)
+		self:scheduleDigest()
 	end
 
 	local verb = created and "Created from file:" or "Updated from file:"
@@ -662,21 +882,35 @@ function SyncSession:onStudioScriptChanged(instance)
 	if not self.running or not StudioScanner.isScript(instance) then
 		return
 	end
-	if self:markSnapshotDirty(instance) or self.applyingPatch then
+
+	-- A script written from a file reports a change too. While its source is
+	-- still exactly what the file held, there is nothing to send back; sending
+	-- it could overwrite a newer save of that file.
+	local expected = self.expectedSource[instance]
+	if expected ~= nil then
+		if instance.Source == expected then
+			return
+		end
+		self.expectedSource[instance] = nil
+	end
+
+	if self:markSnapshotDirty(instance) then
+		return
+	end
+	-- The first snapshot has not begun; it will read this source itself.
+	if not self.snapshotStarted then
 		return
 	end
 
-	if not StudioScanner.isIncluded(instance) or not StudioScanner.isScript(instance) then
-		return
-	end
-
+	local client = self.client
 	local record = StudioScanner.toRecord(instance)
-	if not record then
+	if not client or not record then
 		return
 	end
 
 	self:indexInstance(instance)
-	self:send({
+	self:announce(record.guid, StudioScanner.recordDigest(record.guid, record.className, record.path))
+	client:post({
 		type = Protocol.ClientMessage.SCRIPT_CHANGED,
 		guid = record.guid,
 		path = record.path,
@@ -738,6 +972,7 @@ function SyncSession:detachInstance(instance, keepGuid)
 	end
 	self:refreshAncestorWatchers(instance)
 	self.pendingInstances[instance] = nil
+	self.expectedSource[instance] = nil
 	if not keepGuid then
 		local guid = self.instanceToGuid[instance]
 		self.instanceToGuid[instance] = nil
@@ -747,42 +982,84 @@ function SyncSession:detachInstance(instance, keepGuid)
 	end
 end
 
--- Called after Parent events settle, or while reconciling a completed
--- snapshot. A removal retains its GUID until its final state is known.
-function SyncSession:syncInstance(instance, client)
+-- Bring the daemon up to date with one script's current state. Called after
+-- Parent/Name events settle, and while reconciling a completed snapshot.
+--
+-- Nothing in here yields: the script's state is read, this session's
+-- bookkeeping is updated and the message is queued in a single step. A script
+-- that is deleted and restored (or the reverse) while earlier messages are
+-- still in flight therefore cannot end up tracked on one side only.
+function SyncSession:syncInstance(instance, client, withSource)
 	if not StudioScanner.isScript(instance) then
 		return true
 	end
-	local record = StudioScanner.toRecord(instance, true)
+	client = client or self.client
+	if not client then
+		return false, "Daemon connection is closed."
+	end
+
+	local record = StudioScanner.toRecord(instance, false)
 	if record then
 		self:attachInstance(instance)
 		self:refreshAncestorWatchers(instance)
-		local ok, err = (client or self.client):send({
+		self.guidToInstance[record.guid] = instance
+		self.instanceToGuid[instance] = record.guid
+
+		local hash = StudioScanner.recordDigest(record.guid, record.className, record.path)
+		local known = self.announced[record.guid]
+		if known and not withSource then
+			if known == hash then
+				return true
+			end
+			-- The daemon already holds the source: a rename or move is just a
+			-- new path, however large the script is.
+			self:announce(record.guid, hash)
+			if not self.bulkSync then
+				self:emitActivity("Script moved:", table.concat(record.path, "/"))
+			end
+			return client:post({
+				type = Protocol.ClientMessage.INSTANCE_MOVED,
+				guid = record.guid,
+				path = record.path,
+			})
+		end
+
+		record.source = instance.Source
+		self:announce(record.guid, hash)
+		if not self.bulkSync then
+			self:emitActivity("Script synced:", table.concat(record.path, "/"))
+		end
+		return client:post({
 			type = Protocol.ClientMessage.INSTANCE_CHANGED,
 			instance = record,
 		})
-		if ok then
-			self:emitActivity("Script path changed:", table.concat(record.path, "/"))
-		end
-		return ok, err
 	end
-	local guid = self.instanceToGuid[instance]
-	local ok, err = true, nil
-	if guid then
-		ok, err = (client or self.client):send({ type = Protocol.ClientMessage.INSTANCE_REMOVED, guid = guid })
-		if ok then
-			self:emitActivity("Script removed:", guid)
-		end
-	end
+
+	-- The script is gone from the synced services. Its debug id is still
+	-- readable, so the removal can always be named even if the index lost it.
+	local guid = self.instanceToGuid[instance] or StudioScanner.getGuid(instance)
 	self:detachInstance(instance)
-	return ok, err
+	if guid and self:forget(guid) then
+		if not self.bulkSync then
+			self:emitActivity("Script removed:", instance.Name)
+		end
+		return client:post({ type = Protocol.ClientMessage.INSTANCE_REMOVED, guid = guid })
+	end
+	return true
 end
 
 function SyncSession:onInstanceChanged(instance)
 	if not self.running or not StudioScanner.isScript(instance) then
 		return
 	end
-	if self:markSnapshotDirty(instance) or self.applyingPatch then
+	-- Never dropped: a change either joins the running snapshot's reconcile set
+	-- or the next flush.
+	if self:markSnapshotDirty(instance) then
+		return
+	end
+	-- Before this connection's first snapshot there is nothing to update yet:
+	-- that snapshot walks every tracked script and reads its current state.
+	if not self.snapshotStarted then
 		return
 	end
 	self.pendingInstances[instance] = true
@@ -796,14 +1073,46 @@ function SyncSession:onInstanceChanged(instance)
 			return
 		end
 		self.flushScheduled = false
-		local pending = self.pendingInstances
-		self.pendingInstances = {}
-		for changed in pairs(pending) do
-			if not self:markSnapshotDirty(changed) then
-				self:syncInstance(changed, client)
+		self:flushPending(client)
+	end)
+end
+
+function SyncSession:flushPending(client)
+	local pending = self.pendingInstances
+	self.pendingInstances = {}
+	local count = 0
+	for _ in pairs(pending) do
+		count += 1
+	end
+	if count == 0 then
+		return
+	end
+	-- Renaming a folder above thousands of scripts is one line, not thousands.
+	local bulk = count > 20
+	self.bulkSync = bulk
+	-- Removals go out before additions and moves, so a script that replaces
+	-- another under the same name never has its file taken away afterwards.
+	for pass = 1, 2 do
+		for instance in pairs(pending) do
+			if not self.running or self.client ~= client then
+				self.bulkSync = false
+				return
+			end
+			local live = StudioScanner.isIncluded(instance)
+			if (pass == 1) ~= live and not self:markSnapshotDirty(instance) then
+				-- One script failing must not lose the rest of the batch.
+				local ok, err = pcall(self.syncInstance, self, instance, client)
+				if not ok then
+					warn("[Sutz Syncer] Could not sync a script change:", err)
+				end
 			end
 		end
-	end)
+	end
+	self.bulkSync = false
+	if bulk then
+		self:emitActivity("Synced changes to", count, "scripts")
+	end
+	self:scheduleDigest()
 end
 
 function SyncSession:attachInstance(instance)
@@ -869,17 +1178,23 @@ function SyncSession:handleMessage(message)
 			state.error = tostring(message.error or "Daemon rejected the snapshot.")
 		end
 	elseif message.type == Protocol.ServerMessage.PATCH_SCRIPT then
-		self:applyPatch(message)
+		self:enqueueInbound(self.applyPatch, message)
 	elseif message.type == Protocol.ServerMessage.UPSERT_SCRIPT then
-		self:upsertScript(message)
+		self:enqueueInbound(self.upsertScript, message)
 	elseif message.type == Protocol.ServerMessage.PING then
-		self:send({ type = Protocol.ClientMessage.PONG })
+		if self.client then
+			self.client:post({ type = Protocol.ClientMessage.PONG })
+		end
 	elseif message.type == Protocol.ServerMessage.DISCONNECT then
-		self:stop()
+		-- The daemon is shutting down, usually to be restarted.
+		self.lastError = "The daemon shut down."
+		self:emitActivity(self.lastError)
+		self:connectionLost(true)
 	elseif message.type == Protocol.ServerMessage.BUSY then
 		self.lastError = "That daemon is already paired with another Studio. Reconnect to pair with a free one."
 		warn("[Sutz Syncer]", self.lastError)
-		self:stop()
+		self.autoReconnect = false
+		self:shutdown()
 	end
 end
 
@@ -926,7 +1241,7 @@ function SyncSession:connectToUrl(url)
 			log("Daemon connection closed")
 			self.lastError = "Daemon connection closed."
 			self:emitActivity(self.lastError)
-			self:stop()
+			self:connectionLost(true)
 		end
 	end)
 
@@ -938,7 +1253,7 @@ function SyncSession:connectToUrl(url)
 			self.lastError = tostring(err)
 			self:emitActivity("WebSocket error:", tostring(err))
 			if self.running then
-				self:stop()
+				self:connectionLost(true)
 			else
 				self:emitState()
 			end
@@ -986,14 +1301,66 @@ function SyncSession:connectToUrl(url)
 	return true, "ok", queuedMessages, enableForwarding
 end
 
+-- Connect because the user asked to. A session that was established this way
+-- reconnects by itself if the connection later drops.
 function SyncSession:start(baseUrl)
 	if self.running then
 		return true
 	end
 
+	-- A manual connect replaces any automatic attempt, pending or in flight.
+	self.autoReconnect = false
+	self.reconnectToken += 1
+	local token = self.reconnectToken
+	while self.connecting do
+		task.wait()
+	end
+	-- Stopped (or started again) while waiting for that attempt to wind down.
+	if token ~= self.reconnectToken then
+		return false
+	end
+	if self.running then
+		return true
+	end
+
+	local connected = self:connect(baseUrl or Config.WS_URL, false)
+	if connected then
+		self.autoReconnect = true
+		self.reconnectAttempt = 0
+		self.unstableDrops = 0
+	end
+	return connected
+end
+
+function SyncSession:connect(baseUrl, quiet)
+	if self.running then
+		return true
+	end
+	if self.connecting then
+		return false
+	end
+
+	self.connecting = true
+	local ok, result = pcall(self.connectNow, self, baseUrl, quiet, self.reconnectToken)
+	self.connecting = false
+	if not ok then
+		-- Leave nothing half-started behind.
+		self:shutdown()
+		self.lastError = tostring(result)
+		warn("[Sutz Syncer] Could not connect:", self.lastError)
+		return false
+	end
+	return result
+end
+
+-- `quiet` is an automatic reconnect attempt: it only pairs with a daemon that
+-- answers the discovery probe, and it does not report "no daemon" each time.
+function SyncSession:connectNow(baseUrl, quiet, token)
 	self.lastError = nil
 	self.client = nil
 	self.snapshotBatches = false
+	self.snapshotStarted = false
+	self.snapshotCompleted = false
 
 	local configuredUrl = self:setBaseUrl(baseUrl or Config.WS_URL)
 	local discoveredUrl, reason = self:discoverFreeUrl(configuredUrl)
@@ -1006,6 +1373,9 @@ function SyncSession:start(baseUrl)
 				table.insert(candidateUrls, url)
 			end
 		end
+	elseif quiet then
+		self.lastError = "Waiting for a `sutz` daemon to reconnect to."
+		return false
 	elseif reason == "allBusy" then
 		self.lastError = "Every running `sutz` is already paired with a Studio. Run `sutz` again in another terminal, then connect."
 		warn("[Sutz Syncer]", self.lastError)
@@ -1021,9 +1391,11 @@ function SyncSession:start(baseUrl)
 	local queuedMessages = nil
 	local enableForwarding = nil
 	local sawBusy = false
-	local lastFailure = reason
 
 	for _, url in ipairs(candidateUrls) do
+		if token ~= self.reconnectToken then
+			return false
+		end
 		log("Connecting to", url)
 		self:emitActivity("Connecting to", url)
 
@@ -1033,15 +1405,21 @@ function SyncSession:start(baseUrl)
 			queuedMessages = messages or {}
 			enableForwarding = forward
 			break
+		elseif failure == "busy" then
+			sawBusy = true
+			debugLog("Daemon busy:", url)
 		else
-			lastFailure = failure
-			if failure == "busy" then
-				sawBusy = true
-				debugLog("Daemon busy:", url)
-			else
-				debugLog("Connection attempt failed:", url, tostring(failure))
-			end
+			debugLog("Connection attempt failed:", url, tostring(failure))
 		end
+	end
+
+	-- Stopped, or replaced by a manual connect, while this attempt was yielding.
+	if token ~= self.reconnectToken then
+		if self.client then
+			self.client:close()
+			self.client = nil
+		end
+		return false
 	end
 
 	if not connectedUrl then
@@ -1050,9 +1428,11 @@ function SyncSession:start(baseUrl)
 		else
 			self.lastError = "No `sutz` daemon found. Run `sutz` in a terminal first."
 		end
-		warn("[Sutz Syncer]", self.lastError)
-		self.connectedUrl = nil
-		self:emitState()
+		if not quiet then
+			warn("[Sutz Syncer]", self.lastError)
+			self.connectedUrl = nil
+			self:emitState()
+		end
 		return false
 	end
 
@@ -1087,6 +1467,15 @@ function SyncSession:start(baseUrl)
 	end
 	self:attachExistingListeners()
 
+	-- Scanning a large place yields. Until forwarding is on, a close or error
+	-- is not routed to this session, so check for one here.
+	if not self.client or not self.client.connected then
+		self.lastError = "The daemon connection closed while Studio was being scanned."
+		self:emitActivity(self.lastError)
+		self:connectionLost(true)
+		return false
+	end
+
 	if enableForwarding then
 		enableForwarding()
 	end
@@ -1103,7 +1492,74 @@ function SyncSession:start(baseUrl)
 	return true
 end
 
+function SyncSession:isReconnecting()
+	return self.autoReconnect and not self.running
+end
+
+-- The connection ended without the user asking. Tear the session down and,
+-- unless told otherwise, keep trying to get it back: every reconnect starts
+-- with a full snapshot, so nothing changed in the meantime is missed.
+function SyncSession:connectionLost(retry)
+	if not self.running and not self.client then
+		return
+	end
+
+	local shouldRetry = retry == true and self.running and self.autoReconnect
+	local gaveUp = false
+	if shouldRetry then
+		if self.snapshotCompleted then
+			self.unstableDrops = 0
+		else
+			self.unstableDrops += 1
+			if self.unstableDrops >= MAX_UNSTABLE_DROPS then
+				self.autoReconnect = false
+				shouldRetry = false
+				gaveUp = true
+			end
+		end
+	end
+
+	self:shutdown()
+
+	if gaveUp then
+		self:emitActivity("Reconnecting keeps failing, so automatic retries stopped. Press Connect to try again.")
+	elseif shouldRetry then
+		self:scheduleReconnect()
+	end
+end
+
+function SyncSession:scheduleReconnect()
+	self.reconnectToken += 1
+	local token = self.reconnectToken
+	local delays = Config.RECONNECT_DELAYS or { 1, 2, 4, 8, 15 }
+	self.reconnectAttempt += 1
+	local delay = delays[math.min(self.reconnectAttempt, #delays)]
+	if self.reconnectAttempt <= #delays then
+		self:emitActivity(string.format("Reconnecting in %d second(s)...", delay))
+	end
+
+	task.delay(delay, function()
+		if token ~= self.reconnectToken or not self.autoReconnect or self.running then
+			return
+		end
+		if self:connect(self.baseUrl, true) then
+			self:emitActivity("Reconnected. Studio is being resynced.")
+			return
+		end
+		if token == self.reconnectToken and self.autoReconnect and not self.running then
+			self:scheduleReconnect()
+		end
+	end)
+end
+
+-- Disconnect because the user asked to. Also cancels automatic reconnects.
 function SyncSession:stop()
+	self.autoReconnect = false
+	self.reconnectToken += 1
+	self:shutdown()
+end
+
+function SyncSession:shutdown()
 	if not self.running and not self.client then
 		return
 	end
@@ -1114,6 +1570,9 @@ function SyncSession:stop()
 	end
 	self.snapshot = nil
 	self.snapshotBatches = false
+	self.snapshotStarted = false
+	self.snapshotCompleted = false
+	self.bulkSync = false
 
 	for _, connection in ipairs(self.connections) do
 		connection:Disconnect()
@@ -1142,6 +1601,10 @@ function SyncSession:stop()
 	self.ancestorWatchers = {}
 	self.pendingInstances = {}
 	self.flushScheduled = false
+	self.expectedSource = {}
+	self.inbox = {}
+	self.digestToken += 1
+	self:resetAnnounced()
 	self.connectedUrl = nil
 
 	log("Sync stopped")
